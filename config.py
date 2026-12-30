@@ -14,6 +14,7 @@ class Config:
     max_file_size_bytes: int
     max_questions_per_file: int
     db_path: str
+    database_url: str
 
     # Preset choices
     question_count_presets: tuple[int, ...] = (15, 25, 30, 50)
@@ -47,4 +48,5 @@ def load_config() -> Config:
         max_file_size_bytes=max_mb * 1024 * 1024,
         max_questions_per_file=max_questions,
         db_path=os.getenv("DB_PATH", "data/quiz_bot.db").strip() or "data/quiz_bot.db",
+        database_url=os.getenv("DATABASE_URL", "").strip(),
     )
