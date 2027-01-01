@@ -392,24 +392,25 @@ def inline_question_kb(
     selected: Optional[set[int]] = None,
     allow_multiple: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Inline keyboard for Inline quiz mode (long texts, multiple answers, revoting)."""
+    """Inline keyboard for Inline quiz mode (compact letter buttons, full text is in message)."""
     letters = "ABCDEFGHIJKL"
     selected = selected or set()
     rows: list[list[InlineKeyboardButton]] = []
-    for idx, opt in enumerate(options):
+    row: list[InlineKeyboardButton] = []
+    for idx, _opt in enumerate(options):
         letter = letters[idx] if idx < len(letters) else str(idx + 1)
         mark = "✅ " if idx in selected else ""
-        label = f"{mark}{letter}) {opt}"
-        if len(label) > 60:
-            label = label[:59] + "…"
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=label,
-                    callback_data=f"ians:{run_id}:{q_idx}:{idx}",
-                )
-            ]
+        row.append(
+            InlineKeyboardButton(
+                text=f"{mark}{letter}",
+                callback_data=f"ians:{run_id}:{q_idx}:{idx}",
+            )
         )
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
     if allow_multiple:
         rows.append(
             [

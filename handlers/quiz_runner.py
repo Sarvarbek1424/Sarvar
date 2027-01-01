@@ -132,20 +132,29 @@ def _recompute_player_totals(player: PlayerScore) -> None:
     player.total_time_sec = sum(player.q_time.values())
 
 
-async def _wait_for_question_timer(run: ActiveRun, seconds: int) -> None:
-    """Wait until timer ends, everyone in solo chat answers, or run is stopped."""
+async def _wait_for_question_timer(run: ActiveRun, seconds: int) -> bool:
+    """Wait until timer ends, everyone in solo chat answers, or run is stopped.
+
+    Returns True if the timer expired (timed out), False if stopped or answered early.
+    """
     deadline = time.monotonic() + max(5, seconds)
     while not run.stop_event.is_set() and not run.advance_event.is_set():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            break
+            return True
+        stop_task = asyncio.create_task(run.stop_event.wait())
+        adv_task = asyncio.create_task(run.advance_event.wait())
         try:
-            await asyncio.wait_for(
-                run.stop_event.wait(),
-                timeout=min(remaining, 0.5),
+            await asyncio.wait(
+                {stop_task, adv_task},
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-        except asyncio.TimeoutError:
-            pass
+        finally:
+            for t in (stop_task, adv_task):
+                if not t.done():
+                    t.cancel()
+    return False
 
 
 async def _run_quiz_loop(bot: Bot, db: Database, config: Config, run: ActiveRun) -> None:
@@ -214,14 +223,15 @@ async def _run_quiz_loop(bot: Bot, db: Database, config: Config, run: ActiveRun)
                     logger.warning("send_poll failed (%s), falling back to inline mode", exc)
                     use_poll = False
 
+            inline_text: Optional[str] = None
             if not use_poll:
                 run.current_q_mode = "inline"
                 run.current_poll_id = None
-                allow_multi = bool(quiz["allow_multiple_answers"]) or len(q["correct_indices"]) > 1
-                text = _format_inline_question(idx, total, q, time_limit, allow_multi)
+                allow_multi = bool(quiz["allow_multiple_answers"])
+                inline_text = _format_inline_question(idx, total, q, time_limit, allow_multi)
                 sent = await bot.send_message(
                     chat_id=run.chat_id,
-                    text=text,
+                    text=inline_text,
                     parse_mode="HTML",
                     reply_markup=inline_question_kb(
                         run.run_id,
@@ -233,29 +243,72 @@ async def _run_quiz_loop(bot: Bot, db: Database, config: Config, run: ActiveRun)
                 run.current_message_id = sent.message_id
                 run.current_q_sent_at = time.monotonic()
 
-            await _wait_for_question_timer(run, time_limit)
+            timed_out = await _wait_for_question_timer(run, time_limit)
 
-            # Lock inline question message after timer expires and show correct answer + explanation
+            # Lock inline question message after answer or timer expiry and show result
             if run.current_q_mode == "inline" and run.current_message_id:
-                try:
-                    await bot.edit_message_reply_markup(
-                        chat_id=run.chat_id,
-                        message_id=run.current_message_id,
-                        reply_markup=None,
-                    )
-                except TelegramBadRequest:
-                    pass
-                if not run.stop_event.is_set():
-                    letters = "ABCDEFGHIJKL"
-                    correct_labels = ", ".join(
-                        f"<b>{letters[i] if i < len(letters) else i + 1}) {html.escape(q['options'][i])}</b>"
-                        for i in q["correct_indices"]
-                        if 0 <= i < len(q["options"])
-                    )
+                letters = "ABCDEFGHIJKL"
+                correct_labels = ", ".join(
+                    f"<b>{letters[i] if i < len(letters) else i + 1}) {html.escape(q['options'][i])}</b>"
+                    for i in q["correct_indices"]
+                    if 0 <= i < len(q["options"])
+                )
+                if run.stop_event.is_set():
+                    try:
+                        await bot.edit_message_reply_markup(
+                            chat_id=run.chat_id,
+                            message_id=run.current_message_id,
+                            reply_markup=None,
+                        )
+                    except TelegramBadRequest:
+                        pass
+                elif timed_out:
+                    try:
+                        await bot.edit_message_reply_markup(
+                            chat_id=run.chat_id,
+                            message_id=run.current_message_id,
+                            reply_markup=None,
+                        )
+                    except TelegramBadRequest:
+                        pass
                     summary = f"⏰ Vaqt tugadi! To'g'ri javob: {correct_labels}"
                     if q.get("explanation"):
                         summary += f"\n💡 <i>{html.escape(q['explanation'])}</i>"
                     await bot.send_message(run.chat_id, summary, parse_mode="HTML")
+                else:
+                    # User answered in time (solo chat): show result without "Vaqt tugadi!"
+                    player = run.players.get(run.started_by) or next(iter(run.players.values()), None)
+                    is_right = bool(player and player.q_correct.get(idx))
+                    if is_right:
+                        result_line = "✅ <b>To'g'ri javob!</b>"
+                    else:
+                        result_line = f"❌ <b>Noto'g'ri!</b> To'g'ri javob: {correct_labels}"
+                    if q.get("explanation"):
+                        result_line += f"\n💡 <i>{html.escape(q['explanation'])}</i>"
+
+                    edited = False
+                    if inline_text and len(inline_text) + len(result_line) + 2 <= 4096:
+                        try:
+                            await bot.edit_message_text(
+                                chat_id=run.chat_id,
+                                message_id=run.current_message_id,
+                                text=f"{inline_text}\n\n{result_line}",
+                                parse_mode="HTML",
+                                reply_markup=None,
+                            )
+                            edited = True
+                        except TelegramBadRequest:
+                            pass
+                    if not edited:
+                        try:
+                            await bot.edit_message_reply_markup(
+                                chat_id=run.chat_id,
+                                message_id=run.current_message_id,
+                                reply_markup=None,
+                            )
+                        except TelegramBadRequest:
+                            pass
+                        await bot.send_message(run.chat_id, result_line, parse_mode="HTML")
 
             if idx + 1 < total and not run.stop_event.is_set():
                 await asyncio.sleep(1.5)
@@ -516,7 +569,7 @@ async def cb_inline_answer(callback: CallbackQuery) -> None:
 
     q = run.questions[q_idx]
     user = callback.from_user
-    allow_multi = bool(run.quiz["allow_multiple_answers"]) or len(q["correct_indices"]) > 1
+    allow_multi = bool(run.quiz["allow_multiple_answers"])
     allow_revote = bool(run.quiz["allow_revote"])
 
     player = run.players.get(user.id)
@@ -533,7 +586,7 @@ async def cb_inline_answer(callback: CallbackQuery) -> None:
             await callback.answer("Siz allaqachon javob bergansiz!", show_alert=True)
             return
         elapsed = max(0.1, min(time.monotonic() - run.current_q_sent_at, float(run.quiz["time_limit"])))
-        is_right = [opt_idx] == sorted(q["correct_indices"])
+        is_right = opt_idx in q["correct_indices"]
         player.q_correct[q_idx] = is_right
         player.q_time[q_idx] = elapsed
         _recompute_player_totals(player)
