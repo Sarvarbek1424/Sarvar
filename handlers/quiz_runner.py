@@ -207,6 +207,7 @@ async def _run_quiz_loop(bot: Bot, db: Database, config: Config, run: ActiveRun)
                         correct_option_id=int(q["correct_indices"][0]),
                         is_anonymous=is_anonymous_poll,
                         explanation=explanation,
+                        explanation_parse_mode=None,
                         open_period=time_limit,
                     )
                     run.current_message_id = sent.message_id
@@ -521,20 +522,29 @@ async def handle_poll_answer(poll_answer: PollAnswer) -> None:
     q_idx = run.poll_ids[poll_id]
     q = run.questions[q_idx]
     user = poll_answer.user
-    if user is None:
+    voter_chat = poll_answer.voter_chat
+    if user is not None:
+        voter_id = user.id
+        voter_name = user.full_name
+        voter_username = user.username or ""
+    elif voter_chat is not None:
+        voter_id = voter_chat.id
+        voter_name = voter_chat.title or "Anonim admin"
+        voter_username = voter_chat.username or ""
+    else:
         return
 
     elapsed = max(0.1, time.monotonic() - run.poll_sent_at.get(q_idx, run.current_q_sent_at))
     elapsed = min(elapsed, float(run.quiz["time_limit"]))
 
-    player = run.players.get(user.id)
+    player = run.players.get(voter_id)
     if player is None:
         player = PlayerScore(
-            user_id=user.id,
-            full_name=user.full_name,
-            username=user.username or "",
+            user_id=voter_id,
+            full_name=voter_name,
+            username=voter_username,
         )
-        run.players[user.id] = player
+        run.players[voter_id] = player
 
     chosen = sorted(poll_answer.option_ids)
     correct = sorted(q["correct_indices"])
@@ -544,7 +554,7 @@ async def handle_poll_answer(poll_answer: PollAnswer) -> None:
 
     # In solo chat, advance right away after a short pause so the user sees explanation!
     if not run.is_group and q_idx == run.current_idx:
-        run.answered_current.add(user.id)
+        run.answered_current.add(voter_id)
 
         async def _delayed_advance() -> None:
             await asyncio.sleep(1.5)
